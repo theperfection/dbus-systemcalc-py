@@ -219,3 +219,182 @@ class TestChargerSystemState(TestSystemCalcBase):
 			'/Timers/TimeOnInverter': 20,
 			'/Timers/TimeOff': 0,
 		})
+
+
+class TestChargerEnergyFlow(TestSystemCalcBase):
+	""" Energy accounting with standalone AC chargers. These tests document
+	    the existing calculation; the charger state fallback must not change
+	    it. """
+	aggregate = 'com.victronenergy.battery.aggregate'
+	shunt = 'com.victronenergy.battery.ttyS5'
+	charger = 'com.victronenergy.charger.ttyO3'
+	charger2 = 'com.victronenergy.charger.ttyO4'
+	solarcharger = 'com.victronenergy.solarcharger.ttyO5'
+	alternator = 'com.victronenergy.alternator.ttyO6'
+
+	def __init__(self, methodName='runTest'):
+		TestSystemCalcBase.__init__(self, methodName)
+
+	def _add_charger(self, service, voltage, current, state, instance):
+		self._add_device(service, product_name='Charger', values={
+			'/DeviceInstance': instance,
+			'/State': state,
+			'/Dc/0/Voltage': voltage,
+			'/Dc/0/Current': current,
+			'/Dc/1/Voltage': None,
+			'/Dc/1/Current': None,
+			'/Dc/2/Voltage': None,
+			'/Dc/2/Current': None,
+		})
+
+	def _add_bank(self, voltage, current):
+		# Aggregated battery (current from the SmartShunt) and the
+		# battery-mode SmartShunt itself, as in a monitor-only system.
+		self._add_device(self.aggregate, product_name='AggregateBatteries',
+			values={
+				'/DeviceInstance': 99,
+				'/Dc/0/Voltage': voltage,
+				'/Dc/0/Current': current,
+				'/Dc/0/Power': voltage * current,
+				'/Soc': 70.0,
+			})
+		self._add_device(self.shunt, product_name='SmartShunt',
+			values={
+				'/DeviceInstance': 288,
+				'/Dc/0/Voltage': voltage,
+				'/Dc/0/Current': current,
+				'/Dc/0/Power': voltage * current,
+				'/Soc': 71.0,
+			})
+		self._set_setting('/Settings/SystemSetup/BatteryService',
+			'com.victronenergy.battery/99')
+		self._set_setting('/Settings/SystemSetup/HasDcSystem', 1)
+
+	def _add_solarcharger(self, voltage, current):
+		self._add_device(self.solarcharger, product_name='BlueSolar',
+			values={
+				'/Dc/0/Voltage': voltage,
+				'/Dc/0/Current': current,
+				'/Load/I': None,
+			})
+
+	def test_charger_bulk_while_battery_discharges(self):
+		# Observed system: charger about 100 W in bulk, MPPT 0 W, battery
+		# discharging with 85 W, DC loads 185 W.
+		voltage = 13.23
+		self._add_bank(voltage, -6.4)
+		self._add_solarcharger(voltage, 0.0)
+		self._add_charger(self.charger, voltage, 100.0 / voltage, CHARGER_BULK, 0)
+		self._update_values()
+		battery_power = voltage * -6.4
+		self._check_values({
+			'/SystemState/State': CHARGER_BULK,
+			'/ActiveBatteryService': 'com.victronenergy.battery/99',
+			'/Dc/Charger/Power': 100.0,
+			'/Dc/Pv/Power': 0.0,
+			'/Dc/Battery/Power': battery_power,
+			'/Dc/System/Power': 100.0 - battery_power,
+			'/Dc/InverterCharger/Power': None,
+		})
+		self.assertAlmostEqual(self._service['/Dc/System/Power'], 184.672)
+
+	def test_charger_connected_but_idle(self):
+		# Connected and not delivering power: 0 W, not invalid.
+		self._add_bank(13.3, -2.0)
+		self._add_charger(self.charger, 13.3, 0.0, CHARGER_OFF, 0)
+		self._update_values()
+		self._check_values({
+			'/SystemState/State': 0,
+			'/Dc/Charger/Power': 0.0,
+			'/Dc/System/Power': 13.3 * 2.0,
+		})
+
+	def test_multiple_chargers_power_summed(self):
+		self._add_bank(13.3, 5.0)
+		self._add_charger(self.charger, 13.3, 7.0, CHARGER_ABSORPTION, 0)
+		self._add_charger(self.charger2, 13.3, 3.0, CHARGER_FLOAT, 1)
+		self._update_values()
+		self._check_values({
+			'/SystemState/State': CHARGER_ABSORPTION,
+			'/Dc/Charger/Power': 13.3 * 10.0,
+			'/Dc/System/Power': 13.3 * 10.0 - 13.3 * 5.0,
+		})
+
+	def test_charger_power_unavailable(self):
+		# A charger without output values (eg. communication lost and the
+		# driver invalidated them) is not counted, and with no other charger
+		# /Dc/Charger/Power is invalid rather than 0.
+		self._add_bank(13.3, -2.0)
+		self._add_charger(self.charger, None, None, None, 0)
+		self._update_values()
+		self._check_values({
+			'/SystemState/State': 0,
+			'/Dc/Charger/Power': None,
+		})
+
+	def test_charger_lost_and_recovered(self):
+		self._add_bank(13.3, 1.0)
+		self._add_charger(self.charger, 13.3, 7.0, CHARGER_BULK, 0)
+		self._add_charger(self.charger2, 13.3, 3.0, CHARGER_BULK, 1)
+		self._update_values()
+		self._check_values({'/Dc/Charger/Power': 13.3 * 10.0})
+
+		# One charger stops reporting: only the other one is counted.
+		for path in ('/State', '/Dc/0/Voltage', '/Dc/0/Current'):
+			self._monitor.set_value(self.charger2, path, None)
+		self._update_values()
+		self._check_values({
+			'/SystemState/State': CHARGER_BULK,
+			'/Dc/Charger/Power': 13.3 * 7.0,
+		})
+
+		# Its service disappears, then comes back.
+		self._remove_device(self.charger2)
+		self._update_values()
+		self._check_values({'/Dc/Charger/Power': 13.3 * 7.0})
+		self._add_charger(self.charger2, 13.3, 3.0, CHARGER_BULK, 1)
+		self._update_values()
+		self._check_values({'/Dc/Charger/Power': 13.3 * 10.0})
+
+	def test_charger_with_solar_and_alternator(self):
+		# Each source keeps its own path; the DC system estimate adds them
+		# once each.
+		self._add_bank(13.3, 2.0)
+		self._add_solarcharger(13.3, 4.0)
+		self._add_device(self.alternator, product_name='Orion XS',
+			values={'/Dc/0/Power': 13.3 * 3.0})
+		self._add_charger(self.charger, 13.3, 5.0, CHARGER_BULK, 0)
+		self._update_values()
+		self._check_values({
+			'/Dc/Charger/Power': 13.3 * 5.0,
+			'/Dc/Pv/Power': 13.3 * 4.0,
+			'/Dc/Alternator/Power': 13.3 * 3.0,
+			'/Dc/System/Power': 13.3 * (5.0 + 4.0 + 3.0 - 2.0),
+		})
+
+	def test_charger_with_vebus(self):
+		# A Multi keeps its own DC path and the system state; the charger is
+		# only in /Dc/Charger/Power.
+		self._add_device('com.victronenergy.vebus.ttyO1', product_name='Multi',
+			values={
+				'/Ac/ActiveIn/ActiveInput': 0xF0,
+				'/Ac/ActiveIn/Connected': 0,
+				'/Ac/Out/L1/P': 100,
+				'/Dc/0/Voltage': 13.3,
+				'/Dc/0/Current': -8.0,
+				'/Dc/0/Power': 13.3 * -8.0,
+				'/DeviceInstance': 0,
+				'/Hub4/AssistantId': None,
+				'/Soc': 53.2,
+				'/State': 9,
+				'/VebusMainState': 9,
+			})
+		self._add_bank(13.3, -3.0)
+		self._add_charger(self.charger, 13.3, 5.0, CHARGER_BULK, 0)
+		self._update_values()
+		self._check_values({
+			'/SystemState/State': 9,
+			'/Dc/Charger/Power': 13.3 * 5.0,
+			'/Dc/InverterCharger/Power': 13.3 * -8.0,
+			'/Dc/System/Power': 13.3 * 5.0 + 13.3 * -8.0 - 13.3 * -3.0,
+		})
