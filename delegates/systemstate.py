@@ -23,6 +23,13 @@ class SOCG(object):
     Discharged = 11
     LowSocCharge = 12
 
+def first_non_vebus_inverter(dbusmonitor):
+	""" Return the first Multi RS, Inverter RS or VE.Direct inverter, which
+	    supplies the system state when there is no VE.Bus system. """
+	return next(chain(
+		dbusmonitor.get_service_list('com.victronenergy.acsystem').keys(),
+		dbusmonitor.get_service_list('com.victronenergy.inverter').keys()), None)
+
 class SystemState(SystemCalcDelegate):
 	""" Calculates the system state. If ESS is installed, show that state,
 		otherwise return the VEBus state. """
@@ -36,6 +43,10 @@ class SystemState(SystemCalcDelegate):
 	RECHARGE = 0x102
 	SCHEDULEDCHARGE = 0x103
 	BATTERYPROTECT = 0x105
+
+	# Standalone charger states (com.victronenergy.charger /State)
+	CHARGER_OFF = 0x00
+	CHARGER_FAULT = 0x02
 
 	def __init__(self, sc):
 		super(SystemState, self).__init__()
@@ -71,6 +82,8 @@ class SystemState(SystemCalcDelegate):
 				'/Ess/Sustain',
 			]),
 			('com.victronenergy.inverter', [
+				'/State',]),
+			('com.victronenergy.charger', [
 				'/State',])]
 
 	def get_output(self):
@@ -124,6 +137,30 @@ class SystemState(SystemCalcDelegate):
 		return self._dbusmonitor.get_value(battery,
 			'/Info/ChargeRequest') == 1
 
+	def charger_state(self):
+		""" Derive a system state from standalone AC chargers (eg. a Phoenix
+		    Smart or Blue Smart IP22 charger) for systems without an inverter
+		    or inverter/charger. A fault on any connected charger is reported
+		    first, then the state of the active charger with the lowest device
+		    instance. Returns Off when all connected chargers are off, and
+		    None when no charger reports a state. """
+		states = []
+		for service, instance in sorted(self._dbusmonitor.get_service_list(
+				'com.victronenergy.charger').items(),
+				key=lambda x: (x[1] is None, x[1] or 0, x[0])):
+			if self._dbusmonitor.get_value(service, '/Connected') == 0:
+				continue
+			state = self._dbusmonitor.get_value(service, '/State')
+			if state is not None:
+				states.append(state)
+
+		if not states:
+			return None
+		if SystemState.CHARGER_FAULT in states:
+			return SystemState.CHARGER_FAULT
+		return next((s for s in states if s != SystemState.CHARGER_OFF),
+			SystemState.CHARGER_OFF)
+
 	def state(self, newvalues):
 		vebus = newvalues.get('/VebusService')
 		flags = sc_utils.SmartDict(dict.fromkeys(['LowSoc', 'BatteryLife',
@@ -134,14 +171,17 @@ class SystemState(SystemCalcDelegate):
 		if vebus is None:
 
 			# Look for Multi RS, Inverter RS, or a VE.Direct inverter
-			inverter = next(chain(
-				self._dbusmonitor.get_service_list('com.victronenergy.acsystem').keys(),
-				self._dbusmonitor.get_service_list('com.victronenergy.inverter').keys()), None)
+			inverter = first_non_vebus_inverter(self._dbusmonitor)
 			if inverter is not None:
 				if self._dbusmonitor.get_value(inverter, '/Ess/Sustain') == 1:
 					ss = SystemState.SUSTAIN
 				else:
 					ss = self._dbusmonitor.get_value(inverter, '/State')
+			else:
+				# No inverter at all, only standalone chargers (if any).
+				charger_state = self.charger_state()
+				if charger_state is not None:
+					ss = charger_state
 
 			# Check if we can get the bms state from the selected batteryservice
 			if BatteryService.instance.bms is not None:

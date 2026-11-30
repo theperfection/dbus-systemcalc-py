@@ -4,6 +4,7 @@ from gi.repository import GLib
 # Victron packages
 from ve_utils import exit_on_error
 from delegates.base import SystemCalcDelegate
+from delegates.systemstate import first_non_vebus_inverter
 
 class SourceTimers(SystemCalcDelegate):
 	""" Watches the active input, and based on settings determines how much
@@ -43,11 +44,16 @@ class SourceTimers(SystemCalcDelegate):
 		try:
 			active_in = self._dbusservice['/Ac/ActiveIn/Source']
 			system_state = self._dbusservice['/SystemState/State']
+			vebus_service = self._dbusservice['/VebusService']
 		except KeyError:
 			self._lastrun = self._get_time()
 			return True
 
-		if system_state == 0:
+		if system_state == 0 or (vebus_service is None and
+				first_non_vebus_inverter(self._dbusmonitor) is None):
+			# Without an inverter or inverter/charger, the system state
+			# comes from standalone chargers (if any). That is not time
+			# spent on the inverter, so keep counting it as off.
 			path = '/Timers/TimeOff'
 		else:
 			path = self._paths.get(active_in, '/Timers/TimeOnInverter')
